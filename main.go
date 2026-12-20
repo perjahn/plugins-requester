@@ -204,8 +204,9 @@ func getJenkinsPlugins(pluginNames []string, includeOptional bool) ([]Plugin, er
 
 	plugins := make(map[string]Plugin)
 	for _, suggested := range pluginNames {
-		plugin := jenkinsPlugins.Plugins[suggested]
-		getDependencies(jenkinsPlugins, plugin.Name, plugins, includeOptional)
+		if err := getDependencies(jenkinsPlugins, suggested, plugins, includeOptional); err != nil {
+			return nil, err
+		}
 	}
 
 	var result []Plugin
@@ -216,22 +217,36 @@ func getJenkinsPlugins(pluginNames []string, includeOptional bool) ([]Plugin, er
 	return result, nil
 }
 
-func getDependencies(allPlugins JenkinsPlugins, pluginName string, plugins map[string]Plugin, includeOptional bool) {
-	stack := []string{pluginName}
+func getDependencies(allPlugins JenkinsPlugins, pluginName string, plugins map[string]Plugin, includeOptional bool) error {
+	type stackEntry struct {
+		name string
+		path []string
+	}
+
+	stack := []stackEntry{{name: pluginName, path: []string{pluginName}}}
 
 	for len(stack) > 0 {
-		currentName := stack[len(stack)-1]
+		entry := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
+		currentName := entry.name
 
 		if _, exists := plugins[currentName]; exists {
 			continue
 		}
 
-		plugin := allPlugins.Plugins[currentName]
+		plugin, exists := allPlugins.Plugins[currentName]
+		if !exists {
+			return fmt.Errorf(
+				"plugin %q is missing from the Jenkins plugin list (dependency chain: %s)",
+				currentName,
+				strings.Join(entry.path, " -> "),
+			)
+		}
 
 		for _, dependency := range plugin.Dependencies {
 			if !dependency.Optional || includeOptional {
-				stack = append(stack, dependency.Name)
+				path := append(append([]string(nil), entry.path...), dependency.Name)
+				stack = append(stack, stackEntry{name: dependency.Name, path: path})
 			}
 		}
 
@@ -242,6 +257,8 @@ func getDependencies(allPlugins JenkinsPlugins, pluginName string, plugins map[s
 			Size:    0,
 		}
 	}
+
+	return nil
 }
 
 func downloadPlugins(plugins []Plugin) error {
@@ -269,11 +286,14 @@ func downloadPlugins(plugins []Plugin) error {
 		}(i, plugin.Url)
 	}
 
-	wg.Wait()
-	close(results)
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
 
 	var downloadErrors []error
 	for result := range results {
+		fmt.Print(".")
 		if result.err != nil {
 			downloadErrors = append(downloadErrors,
 				fmt.Errorf("%s: %w", plugins[result.index].Name, result.err),
@@ -284,6 +304,7 @@ func downloadPlugins(plugins []Plugin) error {
 		plugins[result.index].Sha256 = result.sha256
 		plugins[result.index].Size = result.size
 	}
+	fmt.Println()
 
 	return errors.Join(downloadErrors...)
 }
