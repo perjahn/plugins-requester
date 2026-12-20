@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 type SuggestedJenkinsPluginsGroup struct {
@@ -46,11 +47,19 @@ type JenkinsDependency struct {
 }
 
 type Plugin struct {
-	Name    string
-	Url     string
-	Version string
-	Size    int64
-	Sha256  string
+	Name     string
+	Url      string
+	Version  string
+	Optional bool
+	Size     int64
+	Sha256   string
+}
+
+type VersionRecord struct {
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+	Date     string `json:"date"`
+	Optional bool   `json:"optional"`
 }
 
 func main() {
@@ -59,7 +68,22 @@ func main() {
 
 	additionalplugins := flag.Args()
 
-	existingVersions := readExistingVersions()
+	currentTimestamp := utcTimestamp(time.Now())
+	versionRecords, migrated, err := loadVersionRecords("versions.json", "versions.txt", currentTimestamp)
+	if err != nil {
+		fmt.Printf("Error reading plugin versions: %v\n", err)
+		os.Exit(1)
+	}
+	if migrated {
+		if err := writeVersionRecords("versions.json", versionRecords); err != nil {
+			fmt.Printf("Error writing versions.json: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	existingVersions := make(map[string]bool)
+	for _, record := range versionRecords {
+		existingVersions[fmt.Sprintf("%s@%s", record.Name, record.Version)] = true
+	}
 
 	suggested, err := getSuggestedPlugins()
 	if err != nil {
@@ -98,40 +122,115 @@ func main() {
 		return plugins[i].Name < plugins[j].Name
 	})
 
-	file, err := os.OpenFile("versions.txt", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-	if err != nil {
-		fmt.Printf("Error opening versions.txt: %v\n", err)
-		os.Exit(1)
-	}
-	defer file.Close()
-
 	var totalSize int64
 	for _, plugin := range plugins {
 		fmt.Printf("Name: '%s', Version: '%s', Url: '%s', Size: %d, Sha256: '%s'\n", plugin.Name, plugin.Version, plugin.Url, plugin.Size, plugin.Sha256)
 		totalSize += plugin.Size
-		fmt.Fprintf(file, "%s@%s\n", plugin.Name, plugin.Version)
+		versionRecords = append(versionRecords, VersionRecord{
+			Name:     plugin.Name,
+			Version:  plugin.Version,
+			Date:     currentTimestamp,
+			Optional: plugin.Optional,
+		})
+	}
+
+	if err := appendVersionLines("versions.txt", plugins); err != nil {
+		fmt.Printf("Error writing versions.txt: %v\n", err)
+		os.Exit(1)
+	}
+
+	if err := writeVersionRecords("versions.json", versionRecords); err != nil {
+		fmt.Printf("Error writing versions.json: %v\n", err)
+		os.Exit(1)
 	}
 
 	fmt.Printf("\nTotal downloaded plugins: %d, Total downloaded: %d bytes\n", len(plugins), totalSize)
 }
 
-func readExistingVersions() map[string]bool {
-	existing := make(map[string]bool)
+func utcTimestamp(now time.Time) string {
+	return now.UTC().Format(time.RFC3339)
+}
 
-	data, err := os.ReadFile("versions.txt")
+func appendVersionLines(path string, plugins []Plugin) error {
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
-		return existing
+		return fmt.Errorf("opening file: %w", err)
 	}
 
-	lines := strings.SplitSeq(string(data), "\n")
-	for line := range lines {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			existing[line] = true
+	for _, plugin := range plugins {
+		if _, err := fmt.Fprintf(file, "%s@%s\n", plugin.Name, plugin.Version); err != nil {
+			_ = file.Close()
+			return fmt.Errorf("writing plugin %q: %w", plugin.Name, err)
 		}
 	}
 
-	return existing
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("closing file: %w", err)
+	}
+
+	return nil
+}
+
+func loadVersionRecords(jsonPath, legacyPath, date string) ([]VersionRecord, bool, error) {
+	records, err := readVersionRecords(jsonPath)
+	if err == nil {
+		return records, false, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, false, err
+	}
+
+	data, err := os.ReadFile(legacyPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("reading legacy versions file: %w", err)
+	}
+
+	var migratedRecords []VersionRecord
+	for line := range strings.SplitSeq(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+
+		name, version, found := strings.Cut(line, "@")
+		if !found || name == "" || version == "" {
+			return nil, false, fmt.Errorf("invalid legacy version entry %q", line)
+		}
+		migratedRecords = append(migratedRecords, VersionRecord{Name: name, Version: version, Date: date})
+	}
+
+	return migratedRecords, true, nil
+}
+
+func readVersionRecords(path string) ([]VersionRecord, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading file: %w", err)
+	}
+
+	var records []VersionRecord
+	if err := json.Unmarshal(data, &records); err != nil {
+		return nil, fmt.Errorf("parsing JSON: %w", err)
+	}
+
+	return records, nil
+}
+
+func writeVersionRecords(path string, records []VersionRecord) error {
+	data, err := json.MarshalIndent(records, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encoding JSON: %w", err)
+	}
+	data = append(data, '\n')
+
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		return fmt.Errorf("writing file: %w", err)
+	}
+
+	return nil
 }
 
 func getSuggestedPlugins() ([]string, error) {
@@ -219,8 +318,9 @@ func getJenkinsPlugins(pluginNames []string, includeOptional bool) ([]Plugin, er
 
 func getDependencies(allPlugins JenkinsPlugins, pluginName string, plugins map[string]Plugin, includeOptional bool) error {
 	type stackEntry struct {
-		name string
-		path []string
+		name     string
+		path     []string
+		optional bool
 	}
 
 	stack := []stackEntry{{name: pluginName, path: []string{pluginName}}}
@@ -230,7 +330,11 @@ func getDependencies(allPlugins JenkinsPlugins, pluginName string, plugins map[s
 		stack = stack[:len(stack)-1]
 		currentName := entry.name
 
-		if _, exists := plugins[currentName]; exists {
+		if existing, exists := plugins[currentName]; exists {
+			if !entry.optional && existing.Optional {
+				existing.Optional = false
+				plugins[currentName] = existing
+			}
 			continue
 		}
 
@@ -246,15 +350,20 @@ func getDependencies(allPlugins JenkinsPlugins, pluginName string, plugins map[s
 		for _, dependency := range plugin.Dependencies {
 			if !dependency.Optional || includeOptional {
 				path := append(append([]string(nil), entry.path...), dependency.Name)
-				stack = append(stack, stackEntry{name: dependency.Name, path: path})
+				stack = append(stack, stackEntry{
+					name:     dependency.Name,
+					path:     path,
+					optional: dependency.Optional,
+				})
 			}
 		}
 
 		plugins[currentName] = Plugin{
-			Name:    plugin.Name,
-			Url:     plugin.Url,
-			Version: plugin.Version,
-			Size:    0,
+			Name:     plugin.Name,
+			Url:      plugin.Url,
+			Version:  plugin.Version,
+			Optional: entry.optional,
+			Size:     0,
 		}
 	}
 
